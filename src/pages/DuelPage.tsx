@@ -7,8 +7,12 @@ import {
   POPULAR_SYMBOLS,
 } from '../lib/phoenix.ts';
 import type { Candle, MarketInfo } from '../lib/phoenix.ts';
-import { subscribeMarket } from '../lib/phoenix-ws.ts';
-import type { MarketTick } from '../lib/phoenix-ws.ts';
+import {
+  getConnectionStatus,
+  subscribeConnectionStatus,
+  subscribeMarket,
+} from '../lib/phoenix-ws.ts';
+import type { ConnectionStatus, MarketTick } from '../lib/phoenix-ws.ts';
 import {
   checkLiquidation,
   closePosition,
@@ -37,8 +41,6 @@ import ResultScreen from './ResultScreen.tsx';
 import { fmtClock, fmtPct, fmtPrice } from '../components/format.ts';
 import type { DuelMode } from './Lobby.tsx';
 
-type ConnStatus = 'connecting' | 'live' | 'polling' | 'reconnecting';
-
 interface Props {
   duel: Duel;
   meId: string | null;
@@ -65,15 +67,13 @@ export default function DuelPage({ duel: initialDuel, meId, mode, onExit, onRema
   const [candles, setCandles] = useState<Candle[]>([]);
   const [candlesLoading, setCandlesLoading] = useState(true);
   const [funding, setFunding] = useState<string | null>(null);
-  const [connStatus, setConnStatus] = useState<ConnStatus>('connecting');
+  const [connStatus, setConnStatus] = useState<ConnectionStatus>(() => getConnectionStatus());
   const [now, setNow] = useState(() => Date.now());
   const [limitOrders, setLimitOrders] = useState<Record<string, LimitOrder[]>>({});
   const limitOrdersRef = useRef<Record<string, LimitOrder[]>>({});
 
   const pendingTicksRef = useRef<Record<string, MarketTick>>({});
   const ticksDirtyRef = useRef(false);
-  const lastArrivalRef = useRef<Record<string, number>>({});
-  const lastGapRef = useRef<Record<string, number>>({});
   const historyRef = useRef<Record<string, number[]>>({});
 
   function setSelectedBoth(sym: string) {
@@ -129,15 +129,16 @@ export default function DuelPage({ duel: initialDuel, meId, mode, onExit, onRema
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Connection badge reads the REAL transport status from the WS layer
+  // (Live only while the WS is open and no symbol is on REST polling).
+  // Never inferred from tick cadence — polling latency used to fake "Live".
+  useEffect(() => subscribeConnectionStatus(setConnStatus), []);
+
   // Subscribe to live ticks for every symbol; flush into state ~4x/sec.
   useEffect(() => {
     if (symbols.length === 0) return;
     const unsubs = symbols.map((sym) =>
       subscribeMarket(sym, (tick) => {
-        const nowMs = Date.now();
-        const prev = lastArrivalRef.current[sym] ?? 0;
-        if (prev > 0) lastGapRef.current[sym] = nowMs - prev;
-        lastArrivalRef.current[sym] = nowMs;
         pendingTicksRef.current = { ...pendingTicksRef.current, [sym]: tick };
         ticksDirtyRef.current = true;
       }),
@@ -155,17 +156,6 @@ export default function DuelPage({ duel: initialDuel, meId, mode, onExit, onRema
         if (hist.length > 100) hist.splice(0, hist.length - 100);
         historyRef.current[sym] = hist;
       }
-      // Connection status from the selected symbol's tick cadence.
-      const sel = selectedRef.current;
-      const last = lastArrivalRef.current[sel] ?? 0;
-      const gap = lastGapRef.current[sel] ?? 0;
-      const age = Date.now() - last;
-      let status: ConnStatus;
-      if (last === 0) status = 'connecting';
-      else if (age > 10_000) status = 'reconnecting';
-      else if (gap >= 3_500) status = 'polling';
-      else status = 'live';
-      setConnStatus((prev) => (prev === status ? prev : status));
     }, 300);
     return () => {
       clearInterval(flush);
@@ -528,10 +518,10 @@ export default function DuelPage({ duel: initialDuel, meId, mode, onExit, onRema
     onExit();
   }
 
-  const connLabel: Record<ConnStatus, string> = {
+  const connLabel: Record<ConnectionStatus, string> = {
     connecting: 'Connecting…',
     live: 'Live',
-    polling: 'Polling fallback',
+    polling: 'Polling',
     reconnecting: 'Reconnecting…',
   };
 

@@ -19,6 +19,13 @@
  * - If the WS is down or silent for a symbol for >10s, REST polling every
  *   5s takes over for that symbol; polling stops as soon as WS data flows.
  * - Uses the global WebSocket (browser + Node 22+), no extra dependency.
+ *
+ * Connection status (exported via getConnectionStatus /
+ * subscribeConnectionStatus) reflects the REAL transport, never the tick
+ * cadence: 'live' only while the WS is open and no symbol is on REST
+ * polling; 'polling' while any subscribed symbol is fed by REST polling;
+ * 'reconnecting' while the WS is down and a retry is pending/in flight;
+ * 'connecting' before the first attempt has resolved either way.
  */
 
 import { fetchMarkPrice, fetchOrderbook, normalizeSymbol, PHOENIX_WS_URL } from "./phoenix";
@@ -29,7 +36,10 @@ export interface MarketTick {
   asks: [number, number][];
 }
 
+export type ConnectionStatus = "connecting" | "live" | "polling" | "reconnecting";
+
 type TickCallback = (tick: MarketTick) => void;
+type StatusCallback = (status: ConnectionStatus) => void;
 
 const CONNECT_TIMEOUT_MS = 30_000;
 const STALE_AFTER_MS = 10_000;
@@ -56,6 +66,56 @@ let reconnectAttempts = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 let stopped = false;
+
+const statusListeners = new Set<StatusCallback>();
+let lastStatus: ConnectionStatus = "connecting";
+
+/**
+ * The real transport status. 'live' requires the WS open AND no subscribed
+ * symbol currently fed by REST polling — a silent-but-open socket whose data
+ * actually comes from polling must never read as Live.
+ */
+function computeStatus(): ConnectionStatus {
+  const anyPolling = [...symbols.values()].some(
+    (st) => st.callbacks.size > 0 && st.pollTimer !== null,
+  );
+  if (anyPolling) return "polling";
+  if (ws !== null && ws.readyState === WebSocket.OPEN) return "live";
+  if (connecting) return reconnectAttempts === 0 ? "connecting" : "reconnecting";
+  if (reconnectTimer !== null) return "reconnecting";
+  return "connecting";
+}
+
+function notifyStatus(): void {
+  const s = computeStatus();
+  if (s === lastStatus) return;
+  lastStatus = s;
+  for (const cb of [...statusListeners]) {
+    try {
+      cb(s);
+    } catch {
+      // A crashing listener must not break the stream for the others.
+    }
+  }
+}
+
+/** Current connection status (see computeStatus). */
+export function getConnectionStatus(): ConnectionStatus {
+  return computeStatus();
+}
+
+/**
+ * Subscribe to connection-status changes (fires on every change only).
+ * Read the current value with getConnectionStatus() — e.g. as a React
+ * useState initializer — so no setState runs synchronously in an effect.
+ * Returns an unsubscribe function.
+ */
+export function subscribeConnectionStatus(cb: StatusCallback): () => void {
+  statusListeners.add(cb);
+  return () => {
+    statusListeners.delete(cb);
+  };
+}
 
 function now(): number {
   return Date.now();
@@ -113,11 +173,13 @@ function scheduleReconnect(): void {
     reconnectTimer = null;
     connect();
   }, delay);
+  notifyStatus();
 }
 
 function connect(): void {
   if (stopped || connecting || (ws && ws.readyState === WebSocket.OPEN)) return;
   connecting = true;
+  notifyStatus();
 
   let socket: WebSocket;
   try {
@@ -125,6 +187,7 @@ function connect(): void {
   } catch {
     connecting = false;
     scheduleReconnect();
+    notifyStatus();
     return;
   }
   ws = socket;
@@ -144,6 +207,7 @@ function connect(): void {
     clearTimeout(connectTimer);
     connecting = false;
     reconnectAttempts = 0;
+    notifyStatus();
     // Resubscribe everything (also after a reconnect).
     for (const st of symbols.values()) {
       if (st.callbacks.size > 0) sendSubscribe(st.symbol);
@@ -190,6 +254,7 @@ function connect(): void {
     connecting = false;
     if (ws === socket) ws = null;
     scheduleReconnect();
+    notifyStatus();
   };
   socket.addEventListener("close", onDown);
   socket.addEventListener("error", onDown);
@@ -220,12 +285,14 @@ function startPolling(st: SymbolState): void {
   if (st.pollTimer !== null) return;
   void pollOnce(st);
   st.pollTimer = setInterval(() => void pollOnce(st), POLL_INTERVAL_MS);
+  notifyStatus();
 }
 
 function stopPolling(st: SymbolState): void {
   if (st.pollTimer !== null) {
     clearInterval(st.pollTimer);
     st.pollTimer = null;
+    notifyStatus();
   }
 }
 
